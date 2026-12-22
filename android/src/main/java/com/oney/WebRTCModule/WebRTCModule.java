@@ -1868,6 +1868,94 @@ public class WebRTCModule extends ReactContextBaseJavaModule {
         return request;
     }
 
+    // ── Native audio taps (on-device live transcription) ─────────────────────────────────────────
+    // For NATIVE consumers only (a Kotlin/C++ module reached through getNativeModule): audio never
+    // crosses into JS here. A local audio track taps the microphone at the call recorder's read-only
+    // point; a remote audio track gets its own AudioTrackSink (WebRTC allows several per track, so a
+    // recording on the same track is untouched).
+    private final Map<com.oney.WebRTCModule.audio.SiperbAudioTap, Runnable> audioTapDetachers = new HashMap<>();
+
+    /**
+     * Attach {@code tap} to the audio of {@code trackId}. Returns "local" (the microphone),
+     * "remote" (that remote track), or null (no such audio track, or no mic capture on this ADM).
+     * Runs on the WebRTC executor, where the track maps live.
+     */
+    @Nullable
+    public String addAudioTap(String trackId, com.oney.WebRTCModule.audio.SiperbAudioTap tap) {
+        try {
+            return ThreadUtils.submitToExecutor(() -> addAudioTapOnExecutor(trackId, tap)).get();
+        } catch (Exception e) {
+            Log.w(TAG, "addAudioTap failed", e);
+            return null;
+        }
+    }
+
+    public void removeAudioTap(com.oney.WebRTCModule.audio.SiperbAudioTap tap) {
+        ThreadUtils.runOnExecutor(() -> {
+            Runnable detach = audioTapDetachers.remove(tap);
+            if (detach != null) {
+                detach.run();
+            }
+        });
+    }
+
+    @Nullable
+    private String addAudioTapOnExecutor(String trackId, com.oney.WebRTCModule.audio.SiperbAudioTap tap) {
+        Runnable previous = audioTapDetachers.remove(tap);
+        if (previous != null) {
+            previous.run();
+        }
+        MediaStreamTrack local = getLocalTrack(trackId);
+        if (local instanceof AudioTrack) {
+            if (!mCallAudioRecordingManager.isMicCaptureAvailable()) {
+                Log.w(TAG, "addAudioTap: no mic capture on this audio device module");
+                return null;
+            }
+            mCallAudioRecordingManager.addMicTap(tap);
+            audioTapDetachers.put(tap, () -> mCallAudioRecordingManager.removeMicTap(tap));
+            return "local";
+        }
+        MediaStreamTrack remote = findRemoteTrack(trackId, null);
+        if (remote instanceof AudioTrack) {
+            final AudioTrack track = (AudioTrack) remote;
+            final org.webrtc.AudioTrackSink sink = new org.webrtc.AudioTrackSink() {
+                private short[] scratch = new short[0];
+
+                @Override
+                public void onData(java.nio.ByteBuffer audioData, int bitsPerSample, int sampleRate,
+                        int numberOfChannels, int numberOfFrames, long absoluteCaptureTimestampMs) {
+                    if (bitsPerSample != 16) {
+                        return;
+                    }
+                    java.nio.ShortBuffer shorts = audioData.order(java.nio.ByteOrder.LITTLE_ENDIAN).asShortBuffer();
+                    int total = Math.min(numberOfFrames * numberOfChannels, shorts.remaining());
+                    if (total <= 0) {
+                        return;
+                    }
+                    if (scratch.length < total) {
+                        scratch = new short[total];
+                    }
+                    shorts.get(scratch, 0, total);
+                    try {
+                        tap.onAudio(scratch, total, sampleRate, numberOfChannels);
+                    } catch (Throwable t) {
+                        Log.w(TAG, "remote tap threw", t);
+                    }
+                }
+            };
+            track.addSink(sink);
+            audioTapDetachers.put(tap, () -> {
+                try {
+                    track.removeSink(sink);
+                } catch (Throwable t) {
+                    // The track may already be disposed (the call ended first): nothing left to detach.
+                }
+            });
+            return "remote";
+        }
+        return null;
+    }
+
     /** Hinted-then-exhaustive remote track lookup, shared by the audio and video resolvers. */
     @Nullable
     private MediaStreamTrack findRemoteTrack(String trackId, @Nullable ReadableArray pcIdHints) {

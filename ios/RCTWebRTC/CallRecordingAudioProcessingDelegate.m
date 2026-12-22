@@ -6,6 +6,10 @@
 // allocation. enum (not static const) so it can size a stack array without a VLA warning.
 enum { kMaxCaptureChannels = 8 };
 
+@interface CallRecordingAudioProcessingDelegate ()
+@property(atomic, copy, readwrite) NSArray<id<SiperbAudioTap>> *micTaps;
+@end
+
 @implementation CallRecordingAudioProcessingDelegate {
     // Written by audioProcessingInitialize..., read in audioProcessingProcess:. Aligned 32-bit
     // loads/stores are atomic on Apple silicon, so a plain ivar is race-safe here.
@@ -20,14 +24,32 @@ enum { kMaxCaptureChannels = 8 };
     free(_monoBuffer);
 }
 
+- (void)siperbAddMicTap:(id<SiperbAudioTap>)tap {
+    @synchronized(self) {
+        NSArray<id<SiperbAudioTap>> *taps = self.micTaps ?: @[];
+        if (![taps containsObject:tap]) {
+            self.micTaps = [taps arrayByAddingObject:tap];
+        }
+    }
+}
+
+- (void)siperbRemoveMicTap:(id<SiperbAudioTap>)tap {
+    @synchronized(self) {
+        NSMutableArray<id<SiperbAudioTap>> *taps = [self.micTaps mutableCopy] ?: [NSMutableArray new];
+        [taps removeObject:tap];
+        self.micTaps = taps;
+    }
+}
+
 - (void)audioProcessingInitializeWithSampleRate:(size_t)sampleRateHz channels:(size_t)channels {
     _sampleRate = (int32_t)sampleRateHz;
 }
 
 - (void)audioProcessingProcess:(RTCAudioBuffer *)audioBuffer {
     NSArray<CallAudioRecorder *> *recorders = self.micRecorders;
-    if (recorders.count == 0) {
-        return;  // fast no-op whenever nothing is recording the mic
+    NSArray<id<SiperbAudioTap>> *taps = self.micTaps;
+    if (recorders.count == 0 && taps.count == 0) {
+        return;  // fast no-op whenever nothing is recording or tapping the mic
     }
     size_t frames = audioBuffer.frames;
     size_t channels = MIN(audioBuffer.channels, kMaxCaptureChannels);
@@ -70,6 +92,9 @@ enum { kMaxCaptureChannels = 8 };
     }
     for (CallAudioRecorder *recorder in recorders) {
         [recorder pushMicSamples:_monoBuffer count:frames sampleRate:sampleRate];
+    }
+    for (id<SiperbAudioTap> tap in taps) {
+        [tap siperbAudioSamples:_monoBuffer frames:frames sampleRate:sampleRate];
     }
 }
 

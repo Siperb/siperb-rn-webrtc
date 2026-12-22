@@ -91,6 +91,8 @@ public class CallAudioRecordingManager {
     // Snapshot for the mic fast path: with no active recorders the audio thread must
     // return immediately, without locking or allocating.
     private volatile CallAudioRecorder[] micRecorders = new CallAudioRecorder[0];
+    // Native mic consumers beside the recorders (live transcription). Copy-on-write, read on the audio thread.
+    private volatile com.oney.WebRTCModule.audio.SiperbAudioTap[] micTaps = new com.oney.WebRTCModule.audio.SiperbAudioTap[0];
     private volatile boolean micCaptureAvailable;
     private final ExecutorService encodeExecutor =
             Executors.newSingleThreadExecutor(r -> new Thread(r, "CallRecordingEncoder"));
@@ -100,7 +102,8 @@ public class CallAudioRecordingManager {
     /** Runs on the WebRTC audio record thread. Copy only; no IO, no heavy allocation. */
     private final JavaAudioDeviceModule.SamplesReadyCallback micDispatcher = samples -> {
         CallAudioRecorder[] targets = micRecorders;
-        if (targets.length == 0) {
+        com.oney.WebRTCModule.audio.SiperbAudioTap[] taps = micTaps;
+        if (targets.length == 0 && taps.length == 0) {
             return;
         }
         if (samples.getAudioFormat() != AudioFormat.ENCODING_PCM_16BIT) {
@@ -124,6 +127,13 @@ public class CallAudioRecordingManager {
         for (CallAudioRecorder recorder : targets) {
             recorder.pushMicSamples(micScratch, totalSamples, samples.getSampleRate(), samples.getChannelCount());
         }
+        for (com.oney.WebRTCModule.audio.SiperbAudioTap tap : taps) {
+            try {
+                tap.onAudio(micScratch, totalSamples, samples.getSampleRate(), samples.getChannelCount());
+            } catch (Throwable t) {
+                Log.w(TAG, "mic tap threw", t);
+            }
+        }
     };
 
     public CallAudioRecordingManager(WebRTCModule module) {
@@ -132,6 +142,33 @@ public class CallAudioRecordingManager {
 
     public JavaAudioDeviceModule.SamplesReadyCallback getMicDispatcher() {
         return micDispatcher;
+    }
+
+    /** Is the microphone tap live (the default ADM, with our samples-ready callback)? */
+    public boolean isMicCaptureAvailable() {
+        return micCaptureAvailable;
+    }
+
+    /** Add a native mic consumer (see SiperbAudioTap). Idempotent. */
+    public synchronized void addMicTap(com.oney.WebRTCModule.audio.SiperbAudioTap tap) {
+        for (com.oney.WebRTCModule.audio.SiperbAudioTap t : micTaps) {
+            if (t == tap) {
+                return;
+            }
+        }
+        com.oney.WebRTCModule.audio.SiperbAudioTap[] next = java.util.Arrays.copyOf(micTaps, micTaps.length + 1);
+        next[micTaps.length] = tap;
+        micTaps = next;
+    }
+
+    public synchronized void removeMicTap(com.oney.WebRTCModule.audio.SiperbAudioTap tap) {
+        List<com.oney.WebRTCModule.audio.SiperbAudioTap> keep = new ArrayList<>();
+        for (com.oney.WebRTCModule.audio.SiperbAudioTap t : micTaps) {
+            if (t != tap) {
+                keep.add(t);
+            }
+        }
+        micTaps = keep.toArray(new com.oney.WebRTCModule.audio.SiperbAudioTap[0]);
     }
 
     /** True only when the default ADM was built with our samples-ready callback chained in. */

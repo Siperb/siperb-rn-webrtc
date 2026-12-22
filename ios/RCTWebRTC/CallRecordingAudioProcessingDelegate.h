@@ -2,6 +2,8 @@
 
 #import <WebRTC/WebRTC.h>
 
+#import "SiperbAudioTap.h"
+
 @class CallAudioRecorder;
 
 /**
@@ -14,5 +16,12 @@
 
 /** Recorders currently wanting mic audio; the manager swaps in an immutable snapshot on start/stop. */
 @property(atomic, copy) NSArray<CallAudioRecorder *> *micRecorders;
+
+/** Native mic consumers beside the recorders (live transcription). Copy-on-write; read on the APM thread. */
+@property(atomic, copy, readonly) NSArray<id<SiperbAudioTap>> *micTaps;
+
+/** Add / remove a native mic consumer (see SiperbAudioTap). Idempotent. */
+- (void)siperbAddMicTap:(id<SiperbAudioTap>)tap;
+- (void)siperbRemoveMicTap:(id<SiperbAudioTap>)tap;
 
 @end
